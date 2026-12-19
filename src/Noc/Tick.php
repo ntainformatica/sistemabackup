@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/AlertEngine.php';
 require_once __DIR__ . '/Notifier.php';
+require_once __DIR__ . '/SecurityMonitor.php';
 
 /**
  * NOC v2 - um ciclo do avaliador (rodar a cada ~5 minutos por tarefa agendada do Coolify):
@@ -56,12 +57,37 @@ SQL;
             }
         }
 
+        // alertas de seguranca: passo isolado; uma falha aqui nunca impede backups, envio nem batimento
+        $sec = isset($opts['security']) && is_array($opts['security']) ? $opts['security'] : null;
+        if ($sec !== null && !empty($sec['enabled'])) {
+            try {
+                $report['security'] = NocSecurityMonitor::evaluate($pdo, $nowUtc, $sec);
+            } catch (Throwable $e) {
+                $report['security'] = ['error' => 'avaliacao_falhou'];
+                error_log('noc tick security: ' . $e->getMessage());
+            }
+        }
+
         $report['dispatch'] = NocNotifier::dispatchPending(
             $pdo,
             $channels,
             isset($opts['base_url']) ? (string) $opts['base_url'] : null,
             (int) ($opts['max_attempts'] ?? 5)
         );
+
+        if ($sec !== null && !empty($sec['enabled'])) {
+            try {
+                $report['dispatch_security'] = NocNotifier::dispatchPendingSecurity(
+                    $pdo,
+                    $channels,
+                    isset($opts['base_url']) ? (string) $opts['base_url'] : null,
+                    (int) ($opts['max_attempts'] ?? 5)
+                );
+            } catch (Throwable $e) {
+                $report['dispatch_security'] = ['error' => 'envio_falhou'];
+                error_log('noc tick security dispatch: ' . $e->getMessage());
+            }
+        }
 
         $report['summary'] = self::maybeSendSummary($pdo, $channels, $nowUtc, $jobs, $opts);
 
@@ -170,6 +196,19 @@ SQL;
             ? "\u{2705} Resumo dos backups de " . $local->format('d/m') . ": tudo certo."
             : "\u{26A0}\u{FE0F} Resumo dos backups de " . $local->format('d/m') . ": " . $bad . ' com problema.';
         $text = $head . "\n" . implode("\n", $lines);
+
+        // linha de seguranca por servidor (D-S3); falha aqui nao derruba o resumo de backups
+        $secCfg = isset($opts['security']) && is_array($opts['security']) ? $opts['security'] : null;
+        if ($secCfg !== null && !empty($secCfg['summary'])) {
+            try {
+                $secLines = NocSecurityMonitor::summaryLines($pdo, $nowUtc);
+                if ($secLines !== []) {
+                    $text .= "\n\n" . implode("\n", $secLines);
+                }
+            } catch (Throwable $e) {
+                error_log('noc summary security: ' . $e->getMessage());
+            }
+        }
 
         foreach ($channels as $ch) {
             $r = $ch->send($text, ['title' => 'Resumo diario', 'severity' => 'info', 'alert_type' => 'SUMMARY']);

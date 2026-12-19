@@ -9,6 +9,7 @@ declare(strict_types=1);
  * Variaveis de ambiente: DB_DSN, DB_USER, DB_PASS; NOC_EVOLUTION_URL, NOC_EVOLUTION_INSTANCE,
  * NOC_EVOLUTION_APIKEY, NOC_WA_TO (numeros separados por virgula); NOC_FALLBACK_WEBHOOK_URL (opcional);
  * NOC_BASE_URL, NOC_REMINDER_HOURS (12), NOC_SUMMARY_HOUR (8; -1 desliga), NOC_MAX_ATTEMPTS (5).
+ * Seguranca (NOC_SEC_*): ver docs/NOC-V2-ARQUITETURA.md; NOC_SEC_ENABLED=1 liga os alertas S1/S2/S3.
  */
 
 if (PHP_SAPI !== 'cli') {
@@ -20,6 +21,7 @@ require_once dirname(__DIR__) . '/config/database.php';
 require_once dirname(__DIR__) . '/src/Noc/Env.php';
 require_once dirname(__DIR__) . '/src/Noc/Channels.php';
 require_once dirname(__DIR__) . '/src/Noc/Tick.php';
+require_once dirname(__DIR__) . '/src/Noc/SecurityAlertEngine.php';
 
 $lock = fopen(sys_get_temp_dir() . '/noc-tick.lock', 'c');
 if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
@@ -37,6 +39,7 @@ try {
             'summary_hour' => (int) (noc_env('NOC_SUMMARY_HOUR', '8') ?? '8'),
             'base_url' => noc_env('NOC_BASE_URL'),
             'max_attempts' => (int) (noc_env('NOC_MAX_ATTEMPTS', '5') ?? '5'),
+            'security' => NocSecurityAlertEngine::configFromEnv(), // alertas desligados ate NOC_SEC_ENABLED=1
         ]
     );
     echo json_encode(['ts' => gmdate('c')] + $report, JSON_UNESCAPED_UNICODE) . "\n";
