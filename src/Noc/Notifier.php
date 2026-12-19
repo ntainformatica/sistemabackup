@@ -154,6 +154,110 @@ final class NocNotifier
         return $text;
     }
 
+    /** Limite de tamanho da mensagem de seguranca (WhatsApp aceita mais; mantemos curta). */
+    public const SECURITY_MAX_CHARS = 1500;
+
+    /**
+     * Mensagem de alerta de seguranca. Usa so title/message/severity (nunca raw_payload_json, token ou telefone).
+     * Corte seguro em UTF-8 (mb_*).
+     */
+    public static function formatSecurityText(array $alert, ?string $baseUrl): string
+    {
+        $prefix = match (strtolower((string) ($alert['severity'] ?? ''))) {
+            'critical', 'high' => "\u{1F6A8}",
+            'medium' => "\u{26A0}\u{FE0F}",
+            default => "\u{2139}\u{FE0F}",
+        };
+        $text = $prefix . ' ' . trim((string) ($alert['title'] ?? '')) . "\n" . trim((string) ($alert['message'] ?? ''));
+        $sev = trim((string) ($alert['severity'] ?? ''));
+        if ($sev !== '') {
+            $text .= "\nGravidade: " . $sev;
+        }
+        if ($baseUrl !== null && $baseUrl !== '') {
+            $text .= "\nPainel: " . rtrim($baseUrl, '/');
+        }
+        if (mb_strlen($text) > self::SECURITY_MAX_CHARS) {
+            $text = mb_substr($text, 0, self::SECURITY_MAX_CHARS - 1) . "\u{2026}";
+        }
+        return $text;
+    }
+
+    /**
+     * Envia os alertas de seguranca pendentes (security_alert_events). Mesmo padrao de reserva atomica do
+     * dispatchPending (UPDATE ... RETURNING); o caminho de backup nao e alterado.
+     *
+     * @param list<NocChannel> $channels
+     * @return array{tried:int,sent:int,failed:int}
+     */
+    public static function dispatchPendingSecurity(
+        PDO $pdo,
+        array $channels,
+        ?string $baseUrl,
+        int $maxAttempts = 5,
+        int $retryMinutes = 2,
+        int $limit = 20
+    ): array {
+        $out = ['tried' => 0, 'sent' => 0, 'failed' => 0];
+        if ($channels === []) {
+            return $out;
+        }
+        $sel = $pdo->prepare(
+            'SELECT id, rule, severity, title, message FROM security_alert_events
+             WHERE notified_at IS NULL AND COALESCE(send_attempts, 0) < :max
+               AND (last_attempt_at IS NULL OR last_attempt_at < now() - make_interval(mins => :retry))
+             ORDER BY id LIMIT :lim'
+        );
+        $sel->bindValue(':max', $maxAttempts, PDO::PARAM_INT);
+        $sel->bindValue(':retry', $retryMinutes, PDO::PARAM_INT);
+        $sel->bindValue(':lim', $limit, PDO::PARAM_INT);
+        $sel->execute();
+        $pending = $sel->fetchAll(PDO::FETCH_ASSOC);
+
+        $claim = $pdo->prepare(
+            'UPDATE security_alert_events SET send_attempts = COALESCE(send_attempts, 0) + 1, last_attempt_at = now()
+             WHERE id = :id AND notified_at IS NULL
+               AND (last_attempt_at IS NULL OR last_attempt_at < now() - make_interval(mins => :retry))
+             RETURNING id'
+        );
+        $done = $pdo->prepare(
+            'UPDATE security_alert_events SET notified_at = now(), sent_via = :via, sent_to = :to, last_send_error = :err WHERE id = :id'
+        );
+        $fail = $pdo->prepare('UPDATE security_alert_events SET last_send_error = :err WHERE id = :id');
+
+        foreach ($pending as $alert) {
+            $claim->bindValue(':id', (int) $alert['id'], PDO::PARAM_INT);
+            $claim->bindValue(':retry', $retryMinutes, PDO::PARAM_INT);
+            $claim->execute();
+            if ($claim->fetchColumn() === false) {
+                continue; // outra execucao reservou
+            }
+            $out['tried']++;
+            $text = self::formatSecurityText($alert, $baseUrl);
+            $meta = ['title' => $alert['title'], 'severity' => $alert['severity'], 'alert_type' => 'SECURITY_' . $alert['rule']];
+            $errors = [];
+            $sent = false;
+            foreach ($channels as $ch) {
+                $r = $ch->send($text, $meta);
+                if ($r['ok']) {
+                    $done->execute([
+                        ':via' => $ch->name(), ':to' => $r['sent_to'],
+                        ':err' => $errors === [] ? null : implode(' | ', $errors), ':id' => $alert['id'],
+                    ]);
+                    $sent = true;
+                    break;
+                }
+                $errors[] = $ch->name() . ':' . ($r['error'] ?? 'falha');
+            }
+            if ($sent) {
+                $out['sent']++;
+            } else {
+                $out['failed']++;
+                $fail->execute([':err' => mb_substr(implode(' | ', $errors), 0, 1000), ':id' => $alert['id']]);
+            }
+        }
+        return $out;
+    }
+
     /**
      * Envia os alertas pendentes. Devolve contadores para o log.
      *
